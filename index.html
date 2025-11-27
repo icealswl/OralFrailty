@@ -1,660 +1,774 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { 
-  Play, 
-  RotateCcw, 
-  CheckCircle, 
-  AlertTriangle, 
-  AlertOctagon, 
-  Activity, 
-  HeartPulse, 
-  ChevronLeft, 
-  Copy,
-  Download,
-  List,
-  Loader2,
-  X
-} from 'lucide-react';
-// Firebase Imports
-import { initializeApp } from 'firebase/app';
-import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
-import { getFirestore, doc, setDoc, onSnapshot, collection, query, addDoc, serverTimestamp } from 'firebase/firestore';
-
-const OralFrailtyTest = () => {
-  // --- Firebase Global Variables (Provided by Canvas Environment) ---
-  const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
-  const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
-  const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
-
-  // --- 상태 관리 ---
-  const [step, setStep] = useState('landing'); // landing, question, result
-  const [currentQuestionIndex, setCurrentQuestionIndex] = useState(0);
-  const [totalScore, setTotalScore] = useState(0);
-  const [history, setHistory] = useState([]); // 답변 기록 (이전 버튼 구현용)
-  const [showToast, setShowToast] = useState(false); // 복사 알림 토스트
-  const [isHistoryModalOpen, setIsHistoryModalOpen] = useState(false); // 기록 모달 상태
-  
-  // 입력 필드 상태
-  const [currentNameInput, setCurrentNameInput] = useState(''); // 이름 입력 필드 값
-  const [currentAgeInput, setCurrentAgeInput] = useState(''); // 나이 입력 필드 값
-  const [currentContactInput, setCurrentContactInput] = useState(''); // 연락처 입력 필드 값
-
-  // 현재 진단 대상 정보
-  const [patientName, setPatientName] = useState(null); 
-  const [patientAge, setPatientAge] = useState(null); 
-  const [patientContact, setPatientContact] = useState(null); 
-  
-  // Firebase States
-  const [db, setDb] = useState(null);
-  const [auth, setAuth] = useState(null);
-  const [userId, setUserId] = useState(null);
-  const [isAuthReady, setIsAuthReady] = useState(false);
-  const [historyData, setHistoryData] = useState([]);
-  const [isLoading, setIsLoading] = useState(true);
-
-  // --- Firebase 초기화 및 인증 ---
-  useEffect(() => {
-    if (!firebaseConfig) {
-      console.error("Firebase config is not available.");
-      setIsLoading(false);
-      return;
-    }
-
-    try {
-      const app = initializeApp(firebaseConfig);
-      const firestore = getFirestore(app);
-      const authInstance = getAuth(app);
-      
-      setDb(firestore);
-      setAuth(authInstance);
-
-      // 인증 상태 리스너 설정
-      const unsubscribe = onAuthStateChanged(authInstance, async (user) => {
-        if (!user) {
-          // 토큰이 없으면 익명 로그인 시도
-          if (initialAuthToken) {
-            await signInWithCustomToken(authInstance, initialAuthToken);
-          } else {
-            // 익명 로그인으로 누구나 사용 가능하게 합니다.
-            await signInAnonymously(authInstance);
-          }
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>한국형 노쇠 지표 자가진단</title>
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap" rel="stylesheet">
+    <!-- Lucide Icons (Inline in JS for simplicity, or use SVG) -->
+    <script type="text/javascript">
+        tailwind.config = {
+            theme: {
+                extend: {
+                    fontFamily: {
+                        sans: ['Inter', 'sans-serif'],
+                    },
+                    keyframes: {
+                        fadeIn: {
+                            '0%': { opacity: '0', transform: 'translateY(10px)' },
+                            '100%': { opacity: '1', transform: 'translateY(0)' },
+                        },
+                        slideIn: {
+                            '0%': { opacity: '0', transform: 'translateX(20px)' },
+                            '100%': { opacity: '1', transform: 'translateX(0)' },
+                        },
+                        bounceSlow: {
+                            '0%, 100%': { transform: 'translateY(-5%)' },
+                            '50%': { transform: 'translateY(0)' },
+                        }
+                    },
+                    animation: {
+                        fadeIn: 'fadeIn 0.5s ease-out',
+                        slideIn: 'slideIn 0.3s ease-out',
+                        bounceSlow: 'bounceSlow 3s infinite ease-in-out',
+                    }
+                }
+            }
         }
-        // 인증 완료 후 userId 설정
-        setUserId(authInstance.currentUser?.uid || 'anonymous');
-        setIsAuthReady(true);
-        setIsLoading(false);
-      });
-
-      return () => unsubscribe();
-    } catch (e) {
-      console.error("Firebase initialization failed:", e);
-      setIsLoading(false);
-    }
-  }, [initialAuthToken, firebaseConfig]);
-
-  // --- Firestore 데이터 리스너 (실시간 기록 불러오기 - 공용 경로 사용) ---
-  useEffect(() => {
-    if (!isAuthReady || !db || !userId) return;
-    
-    // 공용 데이터 경로 사용
-    // 이 경로는 공유 주소로 접근하는 모든 사용자가 기록을 저장하고 볼 수 있도록 합니다.
-    const collectionPath = `artifacts/${appId}/public/data/frailty_history`;
-    const q = query(collection(db, collectionPath));
-    
-    // 실시간 리스너 설정
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const records = [];
-      snapshot.forEach((doc) => {
-        records.push({ id: doc.id, ...doc.data() });
-      });
-      // 최신 기록이 위로 오도록 정렬 (Timestamp 객체의 안정적인 비교)
-      setHistoryData(records.sort((a, b) => {
-        const timeA = a.timestamp && a.timestamp.toDate ? a.timestamp.toDate().getTime() : 0;
-        const timeB = b.timestamp && b.timestamp.toDate ? b.timestamp.toDate().getTime() : 0;
-        return timeB - timeA;
-      }));
-    }, (error) => {
-      console.error("Error fetching history:", error);
-    });
-
-    // 컴포넌트 언마운트 시 리스너 해제
-    return () => unsubscribe();
-  }, [isAuthReady, db, userId, appId]);
-
-
-  // --- 데이터: 한국형 노쇠 지표 (KFI - Korean Frailty Index) ---
-  // 총점 8점 만점 (각 문항 당 0점 또는 1점)
-  const questions = [
-    { id: 1, text: "지난 1년간 병원에 입원한 적이 있습니까?", subText: "아니오: 0점 / 예: 1점 이상", yesScore: 1, noScore: 0, icon: "🏥" },
-    { id: 2, text: "현재 건강 상태는 어떻다고 생각하십니까?", subText: "좋음: 0점 / 나쁨: 1점", yesScore: 1, noScore: 0, icon: "🩺" },
-    { id: 3, text: "정기적으로 복용하는 약이 4가지 이상입니까?", subText: "아니오: 0점 / 예: 1점", yesScore: 1, noScore: 0, icon: "💊" },
-    { id: 4, text: "지난 1년간 옷이 헐렁해질 정도로 체중이 감소했습니까?", subText: "아니오: 0점 / 예: 1점", yesScore: 1, noScore: 0, icon: "⚖️" },
-    { id: 5, text: "지난 한 달 동안 우울하거나 슬프다고 느낀 적이 있습니까?", subText: "아니오: 0점 / 때때로 또는 그 이상: 1점", yesScore: 1, noScore: 0, icon: "😔" },
-    { id: 6, text: "지난 한 달 동안 소변이나 대변이 자신도 모르게 나온 사고(실수)가 있었습니까?", subText: "아니오: 0점 / 때때로 또는 그 이상: 1점", yesScore: 1, noScore: 0, icon: "🚽" },
-    // TUG (Time Up & Go) 검사는 10초 초과가 노쇠에 해당합니다. (Yes = 1점)
-    { id: 7, text: "의자에서 일어나 3m 걸었다가 돌아와 다시 앉는 데 10초 이상 걸리십니까?", subText: "10초 이하: 0점 / 10초 초과: 1점", yesScore: 1, noScore: 0, icon: "🚶" },
-    { id: 8, text: "일상생활에 지장을 줄 정도로 시력이나 청력에 문제가 있습니까?", subText: "정상: 0점 / 비정상: 1점", yesScore: 1, noScore: 0, icon: "👁️👂" }
-  ];
-  // 최대 점수 정의
-  const MAX_SCORE = 8; 
-
-  // --- 로직 핸들러 ---
-
-  // 결과 분석 데이터 반환 (useCallback으로 최적화)
-  const getResultAnalysis = useCallback((score) => {
-    // 한국형 노쇠 지표 (KFI-8) 해석 기준: 
-    // 0-2점: 양호(Healthy), 3-4점: 주의(Pre-frail), 5점 이상: 위험(Frail)
-    if (score >= 5) {
-      return {
-        level: "노쇠 위험 (Frail)",
-        colorClass: "bg-red-50 text-red-900 border-red-200",
-        iconColor: "text-red-500",
-        icon: <AlertOctagon size={64} className="text-red-500 mb-4" />,
-        desc: "노쇠 상태가 의심되며, 건강 위험도가 높습니다. 신체 기능과 인지 기능이 크게 저하되었을 수 있습니다.",
-        action: "가까운 병원이나 보건소에서 '노쇠 정밀 검진'을 받아보세요. 규칙적인 운동과 영양 관리가 시급합니다."
-      };
-    } else if (score >= 3) {
-      return { 
-        level: "노쇠 주의 (Pre-frail)",
-        colorClass: "bg-yellow-50 text-yellow-900 border-yellow-200",
-        iconColor: "text-yellow-500",
-        icon: <AlertTriangle size={64} className="text-yellow-500 mb-4" />,
-        desc: "노쇠가 시작되는 단계입니다. 현재 상태를 유지하거나 악화되면 노쇠 단계로 진행될 위험이 높습니다.",
-        action: "매일 30분 이상 가벼운 운동(걷기, 스트레칭)을 하고, 단백질 위주의 균형 잡힌 식사를 하세요."
-      };
-    } else {
-      return {
-        level: "양호 (Healthy)",
-        colorClass: "bg-green-50 text-green-900 border-green-200",
-        iconColor: "text-green-500",
-        icon: <CheckCircle size={64} className="text-green-500 mb-4" />,
-        desc: "노쇠 위험으로부터 안전하며, 건강한 상태를 유지하고 계십니다.",
-        action: "현재의 건강 관리 습관을 꾸준히 유지하고 정기적으로 신체 활동을 지속해 주세요."
-      };
-    }
-  }, []); // 의존성 없음
-
-  // Firestore에 결과 저장 (공용 경로 사용)
-  const saveResult = async (score, currentPatientName, currentPatientAge, currentPatientContact) => {
-    if (!db || !isAuthReady) {
-      console.error("Firestore is not ready. Cannot save result.");
-      return;
-    }
-    const result = getResultAnalysis(score);
-    
-    // 공용 데이터 경로 사용
-    const collectionPath = `artifacts/${appId}/public/data/frailty_history`; 
-
-    try {
-      await addDoc(collection(db, collectionPath), {
-        patientName: currentPatientName || '익명 사용자', // 이름 저장
-        patientAge: currentPatientAge, // 나이 저장 (숫자)
-        patientContact: currentPatientContact, // 연락처 저장 (문자열)
-        score: score,
-        level: result.level,
-        action: result.action,
-        timestamp: serverTimestamp(),
-        // userId는 익명 사용자 식별용으로 남겨둠
-        recordedBy: userId, 
-      });
-      console.log("Result saved successfully.");
-    } catch (e) {
-      console.error("Error adding document: ", e);
-    }
-  };
-
-  // 답변 선택
-  const handleAnswer = (scoreToAdd) => {
-    // 기록 저장 (이전 단계로 돌아가기 위함)
-    setHistory([...history, { score: scoreToAdd }]);
-    setTotalScore(prev => prev + scoreToAdd);
-
-    if (currentQuestionIndex < questions.length - 1) {
-      setCurrentQuestionIndex(prev => prev + 1);
-    } else {
-      // 마지막 질문이면 결과 저장 후 결과 페이지로 이동
-      // 모든 대상 정보를 포함하여 저장
-      saveResult(totalScore + scoreToAdd, patientName, patientAge, patientContact); 
-      setStep('result');
-    }
-  };
-
-  // 이전 질문으로 돌아가기
-  const handleBack = () => {
-    if (currentQuestionIndex > 0) {
-      const lastAnswer = history[history.length - 1];
-      setTotalScore(prev => prev - lastAnswer.score);
-      setHistory(prev => prev.slice(0, -1));
-      setCurrentQuestionIndex(prev => prev - 1);
-    } else {
-      setStep('landing');
-    }
-  };
-
-  // 초기화
-  const resetTest = () => {
-    setStep('landing');
-    setCurrentQuestionIndex(0);
-    setTotalScore(0);
-    setHistory([]);
-    // 대상 정보 초기화
-    setPatientName(null); 
-    setPatientAge(null); 
-    setPatientContact(null); 
-    // 입력 필드 초기화
-    setCurrentNameInput('');
-    setCurrentAgeInput(''); 
-    setCurrentContactInput(''); 
-  };
-
-  // 결과 텍스트 복사 (클립보드 API)
-  const copyResult = () => {
-    const result = getResultAnalysis(totalScore);
-    const name = patientName || '익명 사용자';
-    const age = patientAge ? `${patientAge}세` : '';
-    const contact = patientContact && patientContact !== '정보 없음' ? `연락처: ${patientContact}` : '';
-    
-    const text = `[한국형 노쇠 자가진단 결과]\n대상: ${name} ${age}\n${contact}\n점수: ${totalScore}점 (총점 ${MAX_SCORE}점)\n진단: ${result.level}\n내용: ${result.desc}\n권장 행동: ${result.action}`;
-    
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-       navigator.clipboard.writeText(text).then(() => {
-          setShowToast(true);
-          setTimeout(() => setShowToast(false), 2000);
-       });
-    } else {
-        const textArea = document.createElement("textarea");
-        textArea.value = text;
-        document.body.appendChild(textArea);
-        textArea.select();
-        try {
-          document.execCommand('copy');
-          setShowToast(true);
-          setTimeout(() => setShowToast(false), 2000);
-        } catch (err) {
-          console.error('Copy failed', err);
+    </script>
+    <style>
+        .animate-spin-slow {
+            animation: spin 3s linear infinite;
         }
-        document.body.removeChild(textArea);
-    }
-  };
-  
-  // CSV 다운로드 함수 (Excel 호환)
-  const exportToCSV = () => {
-    if (historyData.length === 0) {
-      console.log("다운로드할 기록이 없습니다."); 
-      return;
-    }
-
-    // 1. CSV 헤더 정의 (총점 변경)
-    const headers = [
-      "이름", 
-      "나이", 
-      "연락처", 
-      "날짜", 
-      `점수 (총점 ${MAX_SCORE}점)`, // 최대 점수 변경 반영
-      "진단 레벨", 
-      "권장 행동"
-    ];
-
-    // 2. 데이터 매핑 및 포맷팅
-    const csvContent = historyData.map(record => {
-      // Firestore Timestamp 객체를 YYYY-MM-DD HH:mm:ss 형식으로 변환
-      let dateString = '';
-      if (record.timestamp && record.timestamp.toDate) {
-        const date = record.timestamp.toDate();
-        dateString = date.toLocaleString('ko-KR', {
-          year: 'numeric',
-          month: '2-digit',
-          day: '2-digit',
-          hour: '2-digit',
-          minute: '2-digit',
-          second: '2-digit',
-          hour12: false
-        });
-      }
-
-      // 쉼표(,)를 포함할 수 있는 텍스트는 따옴표(")로 묶어줍니다.
-      const escape = (text) => `"${String(text).replace(/"/g, '""')}"`;
-      
-      return [
-        escape(record.patientName || '익명 사용자'), // 이름
-        record.patientAge || 'N/A', // 나이
-        escape(record.patientContact || '정보 없음'), // 연락처
-        dateString,
-        record.score,
-        escape(record.level),
-        escape(record.action)
-      ].join(',');
-    });
-
-    // 3. 최종 CSV 문자열 생성
-    const finalCSV = [
-      headers.join(','), // 헤더 추가
-      ...csvContent      // 데이터 행 추가
-    ].join('\n');
-
-    // 4. 다운로드 트리거 (Blob 및 <a> 태그 사용)
-    const BOM = "\uFEFF"; // 한글 깨짐 방지를 위한 UTF-8 BOM 추가
-    const blob = new Blob([BOM + finalCSV], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.setAttribute('hidden', '');
-    a.setAttribute('href', url);
-    a.setAttribute('download', `한국형_노쇠_진단기록_${new Date().toISOString().slice(0, 10)}.csv`);
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  };
-
-  // --- UI 컴포넌트 렌더링 ---
-  const renderHistoryModal = () => {
-    return (
-      <div className="fixed inset-0 bg-gray-900 bg-opacity-70 flex items-center justify-center p-4 z-50">
-        <div className="w-full max-w-xl bg-white rounded-3xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
-          {/* 모달 헤더 */}
-          <div className="p-5 border-b flex justify-between items-center">
-            <h3 className="text-xl font-bold text-gray-800 flex items-center gap-2">
-              <List size={20} className="text-blue-600"/> 진단 기록 히스토리
-            </h3>
-            <button onClick={() => setIsHistoryModalOpen(false)} className="p-2 rounded-full hover:bg-gray-100 text-gray-500">
-              <X size={24} />
-            </button>
-          </div>
-
-          {/* 모달 내용 */}
-          <div className="flex-1 overflow-y-auto p-5 space-y-4">
-            {historyData.length === 0 ? (
-              <div className="text-center p-8 text-gray-500">
-                <p className="text-lg">저장된 진단 기록이 없습니다.</p>
-                <p className="text-sm">테스트를 완료하시면 여기에 기록이 나타납니다.</p>
-              </div>
-            ) : (
-              historyData.map((record, index) => (
-                <div key={record.id || index} className={`p-4 rounded-xl border-l-4 shadow-sm ${record.level.includes("위험") ? "border-red-500 bg-red-50" : record.level.includes("주의") ? "border-yellow-500 bg-yellow-50" : "border-green-500 bg-green-50"}`}>
-                  <div className="flex justify-between items-start">
-                    <div>
-                      <p className="font-bold text-gray-900 text-xl mb-1 flex items-center gap-2">
-                          {record.patientName || '익명 사용자'} 
-                          {record.patientAge && <span className="text-sm font-normal text-gray-500">({record.patientAge}세)</span>}
-                      </p>
-                      {record.patientContact && record.patientContact !== '정보 없음' && (
-                          <p className="text-xs text-gray-500 mb-2 flex items-center gap-1">
-                              <span className="font-medium">연락처:</span> {record.patientContact}
-                          </p>
-                      )}
-                      <p className="font-bold text-lg">{record.level}</p>
-                      <p className="text-2xl font-extrabold">{record.score}점</p>
-                    </div>
-                    <div className="text-right text-sm text-gray-600">
-                      {record.timestamp && record.timestamp.toDate ? record.timestamp.toDate().toLocaleString('ko-KR', {year: 'numeric', month: '2-digit', day: '2-digit'}) : '날짜 알 수 없음'}
-                    </div>
-                  </div>
-                  <p className="text-sm mt-2 text-gray-700">권장: {record.action}</p>
-                </div>
-              ))
-            )}
-          </div>
-
-          {/* 모달 푸터 */}
-          <div className="p-5 border-t">
-            <button 
-              onClick={exportToCSV}
-              disabled={historyData.length === 0}
-              className="w-full py-3 bg-green-600 hover:bg-green-700 text-white rounded-xl text-lg font-bold flex items-center justify-center gap-2 disabled:opacity-50 transition-all"
-            >
-              <Download size={20} /> Excel 파일로 다운로드 (CSV)
-            </button>
-          </div>
+        .break-keep {
+            word-break: keep-all;
+        }
+    </style>
+</head>
+<body class="bg-gray-50 antialiased min-h-screen">
+    <div id="app" class="min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 flex flex-col items-center justify-center p-4 font-sans text-gray-800 relative">
+        <!-- App Content Will Be Rendered Here -->
+        <div id="loading-spinner" class="text-blue-600 text-xl font-bold">
+            <svg class="animate-spin-slow mr-3 h-6 w-6 inline" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+            </svg>
+            데이터 로딩 중...
         </div>
-      </div>
-    );
-  };
+    </div>
 
+    <!-- Toast Message Container -->
+    <div id="toast-container" class="fixed bottom-10 left-1/2 transform -translate-x-1/2 hidden"></div>
 
-  if (isLoading) {
-    return (
-      <div className="min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 flex flex-col items-center justify-center p-4">
-        <div className="flex items-center text-blue-600 text-xl font-bold">
-          <Loader2 className="animate-spin mr-3" size={24} />
-          데이터 로딩 중...
-        </div>
-        <p className="text-sm text-gray-500 mt-2">Firebase 초기화 및 사용자 인증 중입니다.</p>
-      </div>
-    );
-  }
+    <!-- History Modal Container -->
+    <div id="history-modal-container" class="fixed inset-0 bg-gray-900 bg-opacity-70 items-center justify-center p-4 z-50 hidden"></div>
 
-  return (
-    <div className="min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 flex flex-col items-center justify-center p-4 font-sans text-gray-800 relative">
-      
-      {/* 기록 모달 렌더링 */}
-      {isHistoryModalOpen && renderHistoryModal()}
+    <!-- JavaScript and Firebase Logic -->
+    <script type="module">
+        // --- Firebase Global Variables (Provided by Canvas Environment) ---
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
 
-      {/* 메인 카드 컨테이너 */}
-      <div className="w-full max-w-lg bg-white/90 backdrop-blur-sm rounded-3xl shadow-2xl overflow-hidden border border-white/50 transition-all duration-300">
+        // --- Firebase SDK Imports ---
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, query, onSnapshot, addDoc, serverTimestamp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        // setLogLevel('Debug'); // Uncomment for debugging Firebase logs
+
+        // --- Global State ---
+        const state = {
+            step: 'loading', // loading, landing, question, result
+            currentQuestionIndex: 0,
+            totalScore: 0,
+            history: [], // For back button (stores scores)
+            historyData: [], // Firestore data (full records)
+            patientName: '',
+            patientAge: null,
+            patientContact: '',
+            MAX_SCORE: 8,
+            // KFI Questions (8 items)
+            questions: [
+                { id: 1, text: "지난 1년간 병원에 입원한 적이 있습니까?", subText: "아니오: 0점 / 예: 1점 이상", yesScore: 1, noScore: 0, icon: "🏥" },
+                { id: 2, text: "현재 건강 상태는 어떻다고 생각하십니까?", subText: "좋음: 0점 / 나쁨: 1점", yesScore: 1, noScore: 0, icon: "🩺" },
+                { id: 3, text: "정기적으로 복용하는 약이 4가지 이상입니까?", subText: "아니오: 0점 / 예: 1점", yesScore: 1, noScore: 0, icon: "💊" },
+                { id: 4, text: "지난 1년간 옷이 헐렁해질 정도로 체중이 감소했습니까?", subText: "아니오: 0점 / 예: 1점", yesScore: 1, noScore: 0, icon: "⚖️" },
+                { id: 5, text: "지난 한 달 동안 우울하거나 슬프다고 느낀 적이 있습니까?", subText: "아니오: 0점 / 때때로 또는 그 이상: 1점", yesScore: 1, noScore: 0, icon: "😔" },
+                { id: 6, text: "지난 한 달 동안 소변이나 대변이 자신도 모르게 나온 사고(실수)가 있었습니까?", subText: "아니오: 0점 / 때때로 또는 그 이상: 1점", yesScore: 1, noScore: 0, icon: "🚽" },
+                { id: 7, text: "의자에서 일어나 3m 걸었다가 돌아와 다시 앉는 데 10초 이상 걸리십니까?", subText: "10초 이하: 0점 / 10초 초과: 1점", yesScore: 1, noScore: 0, icon: "🚶" },
+                { id: 8, text: "일상생활에 지장을 줄 정도로 시력이나 청력에 문제가 있습니까?", subText: "정상: 0점 / 비정상: 1점", yesScore: 1, noScore: 0, icon: "👁️👂" }
+            ]
+        };
+
+        // --- Firebase Instances ---
+        let db, auth, userId = null;
+        let isAuthReady = false;
+
+        // --- Firebase Setup and Authentication ---
+        async function setupFirebase() {
+            if (!firebaseConfig) {
+                console.error("Firebase config is not available.");
+                state.step = 'landing';
+                render();
+                return;
+            }
+            
+            try {
+                const app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+
+                onAuthStateChanged(auth, async (user) => {
+                    if (!user) {
+                        if (initialAuthToken) {
+                            await signInWithCustomToken(auth, initialAuthToken);
+                        } else {
+                            await signInAnonymously(auth);
+                        }
+                    }
+                    userId = auth.currentUser?.uid || 'anonymous';
+                    isAuthReady = true;
+                    console.log("Firebase Auth Ready. User ID:", userId);
+                    state.step = 'landing';
+                    render();
+                    fetchHistory(); // Start listening to data once authenticated
+                });
+            } catch (e) {
+                console.error("Firebase initialization failed:", e);
+                state.step = 'landing'; // Fallback to landing if initialization fails
+                render();
+            }
+        }
+
+        // --- Firestore Data Listener (Real-time History) ---
+        function fetchHistory() {
+            if (!isAuthReady || !db) return;
+            
+            // 공용 데이터 경로: 모든 사용자의 기록이 공유됨
+            const collectionPath = `artifacts/${appId}/public/data/frailty_history`;
+            const q = query(collection(db, collectionPath));
+            
+            onSnapshot(q, (snapshot) => {
+                const records = [];
+                snapshot.forEach((doc) => {
+                    records.push({ id: doc.id, ...doc.data() });
+                });
+                
+                // 최신 기록이 위로 오도록 정렬
+                state.historyData = records.sort((a, b) => {
+                    const timeA = a.timestamp && a.timestamp.toDate ? a.timestamp.toDate().getTime() : 0;
+                    const timeB = b.timestamp && b.timestamp.toDate ? b.timestamp.toDate().getTime() : 0;
+                    return timeB - timeA;
+                });
+                console.log("History data updated:", state.historyData.length);
+                
+                // 모달이 열려있다면 업데이트된 기록으로 다시 렌더링
+                if (document.getElementById('history-modal-container').classList.contains('flex')) {
+                    renderHistoryModal();
+                }
+
+            }, (error) => {
+                console.error("Error fetching history:", error);
+            });
+        }
         
-        {/* 상단 헤더 */}
-        <div className="bg-white border-b border-gray-100 p-4 flex items-center justify-between">
-            {step !== 'landing' ? (
-                <button onClick={step === 'result' ? resetTest : handleBack} className="p-2 rounded-full hover:bg-gray-100 text-gray-500 transition-colors">
-                    {step === 'result' ? <RotateCcw size={20}/> : <ChevronLeft size={24} />}
-                </button>
-            ) : (
-                <div className="w-10 h-10"></div> // Spacer
-            )}
-            {/* 앱 내부 타이틀 */}
-            <h1 className="text-lg font-bold text-gray-700 flex items-center gap-2 text-center">
-                <Activity size={20} className="text-blue-600" />
-                한국형 노쇠 지표로 현재 건강 상태 확인
-            </h1>
-            <button 
-                onClick={() => setIsHistoryModalOpen(true)} 
-                className="p-2 rounded-full hover:bg-gray-100 text-blue-600 transition-colors"
-                title="진단 기록 보기"
-            >
-                <List size={20} />
-            </button>
-        </div>
+        // --- Utility: Result Analysis ---
+        function getResultAnalysis(score) {
+            // KFI-8 해석 기준: 0-2점: 양호, 3-4점: 주의, 5점 이상: 위험
+            if (score >= 5) {
+                return {
+                    level: "노쇠 위험 (Frail)",
+                    colorClass: "bg-red-50 text-red-900 border-red-200",
+                    iconColor: "text-red-500",
+                    icon: `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="text-red-500 mb-4"><path d="M12 2L2 22h20L12 2z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>`, // AlertOctagon
+                    desc: "노쇠 상태가 의심되며, 건강 위험도가 높습니다. 신체 기능과 인지 기능이 크게 저하되었을 수 있습니다.",
+                    action: "가까운 병원이나 보건소에서 '노쇠 정밀 검진'을 받아보세요. 규칙적인 운동과 영양 관리가 시급합니다."
+                };
+            } else if (score >= 3) {
+                return { 
+                    level: "노쇠 주의 (Pre-frail)",
+                    colorClass: "bg-yellow-50 text-yellow-900 border-yellow-200",
+                    iconColor: "text-yellow-500",
+                    icon: `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="text-yellow-500 mb-4"><path d="M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>`, // AlertTriangle
+                    desc: "노쇠가 시작되는 단계입니다. 현재 상태를 유지하거나 악화되면 노쇠 단계로 진행될 위험이 높습니다.",
+                    action: "매일 30분 이상 가벼운 운동(걷기, 스트레칭)을 하고, 단백질 위주의 균형 잡힌 식사를 하세요."
+                };
+            } else {
+                return {
+                    level: "양호 (Healthy)",
+                    colorClass: "bg-green-50 text-green-900 border-green-200",
+                    iconColor: "text-green-500",
+                    icon: `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="text-green-500 mb-4"><path d="M22 11.08V12a10 10 0 11-5.93-9.14"/><path d="M22 4L12 14.01l-3-3"/></svg>`, // CheckCircle
+                    desc: "노쇠 위험으로부터 안전하며, 건강한 상태를 유지하고 계십니다.",
+                    action: "현재의 건강 관리 습관을 꾸준히 유지하고 정기적으로 신체 활동을 지속해 주세요."
+                };
+            }
+        }
 
-        {/* 1. 랜딩 페이지 */}
-        {step === 'landing' && (
-          <div className="p-8 flex flex-col items-center text-center animate-fadeIn">
-            <div className="mb-8 p-6 bg-blue-100 rounded-full animate-bounce-slow">
-              <span className="text-6xl">👵👴</span>
-            </div>
+        // --- Data Persistence: Save Result ---
+        async function saveResult(score) {
+            if (!db || !isAuthReady) {
+                console.error("Firestore is not ready. Cannot save result.");
+                return;
+            }
+            const result = getResultAnalysis(score);
             
-            <h2 className="text-3xl font-extrabold text-gray-900 mb-4 leading-tight">
-              한국형 노쇠 지표로<br/>
-              현재 건강 상태 확인
-            </h2>
-            <p className="text-gray-600 mb-6 leading-relaxed">
-              진단 대상자의 정보를 입력하고 <strong>한국형 노쇠 지표(KFI) 8가지 항목</strong>을 확인해보세요.
-            </p>
+            const collectionPath = `artifacts/${appId}/public/data/frailty_history`; 
 
-            {/* 이름 입력 필드 */}
-            <input
-              type="text"
-              placeholder="1. 진단 대상자의 이름(예: 홍길동)"
-              value={currentNameInput}
-              onChange={(e) => setCurrentNameInput(e.target.value)}
-              className="w-full p-3 mb-3 border-2 border-gray-200 rounded-xl focus:border-blue-500 transition-colors text-lg"
-            />
-            
-            {/* 나이 입력 필드 */}
-            <input
-              type="number" 
-              placeholder="2. 나이(예: 65)를 숫자로 입력"
-              value={currentAgeInput}
-              onChange={(e) => setCurrentAgeInput(e.target.value)}
-              className="w-full p-3 mb-3 border-2 border-gray-200 rounded-xl focus:border-blue-500 transition-colors text-lg"
-              min="1"
-            />
-            
-            {/* 연락처 입력 필드 */}
-            <input
-              type="tel" 
-              placeholder="3. 연락처(선택 사항, 예: 010-1234-5678)"
-              value={currentContactInput}
-              onChange={(e) => setCurrentContactInput(e.target.value)}
-              className="w-full p-3 mb-4 border-2 border-gray-200 rounded-xl focus:border-blue-500 transition-colors text-lg"
-            />
+            try {
+                await addDoc(collection(db, collectionPath), {
+                    patientName: state.patientName || '익명 사용자',
+                    patientAge: state.patientAge || '정보 없음',
+                    patientContact: state.patientContact || '정보 없음',
+                    score: score,
+                    level: result.level,
+                    action: result.action,
+                    timestamp: serverTimestamp(),
+                    recordedBy: userId,
+                });
+                console.log("Result saved successfully.");
+            } catch (e) {
+                console.error("Error adding document: ", e);
+            }
+        }
+        
+        // --- Core Logic Handlers ---
 
-            <button 
-              onClick={() => {
-                const name = currentNameInput.trim();
-                const age = parseInt(currentAgeInput.trim(), 10);
-                const contact = currentContactInput.trim();
+        // 답변 선택
+        function handleAnswer(scoreToAdd) {
+            // 점수 기록 (이전 버튼을 위한 스택)
+            state.history.push(scoreToAdd);
+            state.totalScore += scoreToAdd;
+
+            if (state.currentQuestionIndex < state.questions.length - 1) {
+                state.currentQuestionIndex++;
+                render(); // Render next question
+            } else {
+                // 마지막 질문: 결과 저장 후 이동
+                saveResult(state.totalScore);
+                state.step = 'result';
+                render(); // Render result page
+            }
+        }
+
+        // 이전 질문으로 돌아가기
+        function handleBack() {
+            if (state.step === 'result') {
+                resetTest();
+            } else if (state.currentQuestionIndex > 0) {
+                state.currentQuestionIndex--;
+                const lastScore = state.history.pop();
+                state.totalScore -= lastScore;
+                render(); // Render previous question
+            } else {
+                state.step = 'landing';
+                render(); // Back to landing
+            }
+        }
+
+        // 초기화
+        function resetTest() {
+            state.step = 'landing';
+            state.currentQuestionIndex = 0;
+            state.totalScore = 0;
+            state.history = [];
+            state.patientName = '';
+            state.patientAge = null;
+            state.patientContact = '';
+            render();
+        }
+
+        // 결과 텍스트 복사 (클립보드 API)
+        function copyResult() {
+            const result = getResultAnalysis(state.totalScore);
+            const name = state.patientName || '익명 사용자';
+            const age = state.patientAge ? `${state.patientAge}세` : '';
+            const contact = state.patientContact && state.patientContact !== '정보 없음' ? `연락처: ${state.patientContact}` : '';
+            
+            const text = `[한국형 노쇠 자가진단 결과]\n대상: ${name} ${age}\n${contact}\n점수: ${state.totalScore}점 (총점 ${state.MAX_SCORE}점)\n진단: ${result.level}\n내용: ${result.desc}\n권장 행동: ${result.action}`;
+            
+            const showToast = (message) => {
+                const container = document.getElementById('toast-container');
+                container.innerHTML = `
+                    <div class="bg-gray-800 text-white px-6 py-3 rounded-full shadow-lg text-sm font-bold flex items-center gap-2 animate-bounce">
+                        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="text-green-400"><path d="M22 11.08V12a10 10 0 11-5.93-9.14"/><path d="M22 4L12 14.01l-3-3"/></svg>
+                        ${message}
+                    </div>
+                `;
+                container.classList.remove('hidden');
+                setTimeout(() => {
+                    container.classList.add('hidden');
+                    container.innerHTML = '';
+                }, 2000);
+            };
+
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(text).then(() => {
+                    showToast("결과가 복사되었습니다!");
+                }).catch(err => {
+                    console.error('Copy failed using Clipboard API', err);
+                    // Fallback attempt
+                    copyFallback(text, showToast);
+                });
+            } else {
+                copyFallback(text, showToast);
+            }
+        }
+
+        function copyFallback(text, showToast) {
+            const textArea = document.createElement("textarea");
+            textArea.value = text;
+            textArea.style.position = 'fixed'; // Avoid scrolling to bottom
+            document.body.appendChild(textArea);
+            textArea.select();
+            try {
+                document.execCommand('copy');
+                showToast("결과가 복사되었습니다! (Fallback)");
+            } catch (err) {
+                console.error('Copy failed via execCommand', err);
+            }
+            document.body.removeChild(textArea);
+        }
+
+        // CSV 다운로드 함수
+        function exportToCSV() {
+            if (state.historyData.length === 0) {
+                console.log("다운로드할 기록이 없습니다."); 
+                return;
+            }
+
+            const headers = [
+                "이름", 
+                "나이", 
+                "연락처", 
+                "날짜", 
+                `점수 (총점 ${state.MAX_SCORE}점)`,
+                "진단 레벨", 
+                "권장 행동"
+            ];
+
+            const csvContent = state.historyData.map(record => {
+                let dateString = '';
+                if (record.timestamp && record.timestamp.toDate) {
+                    const date = record.timestamp.toDate();
+                    dateString = date.toLocaleString('ko-KR', {
+                        year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', 
+                        minute: '2-digit', second: '2-digit', hour12: false
+                    });
+                }
+
+                const escape = (text) => `"${String(text).replace(/"/g, '""')}"`;
+                
+                return [
+                    escape(record.patientName || '익명 사용자'),
+                    record.patientAge || 'N/A',
+                    escape(record.patientContact || '정보 없음'),
+                    dateString,
+                    record.score,
+                    escape(record.level),
+                    escape(record.action)
+                ].join(',');
+            });
+
+            const finalCSV = [
+                headers.join(','),
+                ...csvContent
+            ].join('\n');
+
+            const BOM = "\uFEFF"; 
+            const blob = new Blob([BOM + finalCSV], { type: 'text/csv;charset=utf-8;' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.setAttribute('hidden', '');
+            a.setAttribute('href', url);
+            a.setAttribute('download', `한국형_노쇠_진단기록_${new Date().toISOString().slice(0, 10)}.csv`);
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+        }
+
+        // --- DOM Rendering Functions ---
+
+        // 아이콘 SVG 템플릿
+        const iconSVG = {
+            Play: `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="currentColor" stroke="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>`,
+            RotateCcw: `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-4.7 1.2"/><path d="M3 6V3h3"/><path d="M12 21V9"/></svg>`,
+            ChevronLeft: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>`,
+            Activity: `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>`,
+            HeartPulse: `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/><path d="M3.2 21.3a6 6 0 0 0 9.8 0"/></svg>`,
+            Copy: `<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
+            List: `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>`,
+            Download: `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`,
+            X: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6L6 18"/><path d="M6 6l12 12"/></svg>`
+        };
+        
+        function renderHeader() {
+            const isLanding = state.step === 'landing';
+            const backButton = isLanding 
+                ? `<div class="w-10 h-10"></div>`
+                : `<button id="back-button" class="p-2 rounded-full hover:bg-gray-100 text-gray-500 transition-colors" title="${state.step === 'result' ? '다시 시작' : '이전 질문'}">
+                    ${state.step === 'result' ? iconSVG.RotateCcw : iconSVG.ChevronLeft}
+                   </button>`;
+            
+            const historyButton = `<button id="history-button" class="p-2 rounded-full hover:bg-gray-100 text-blue-600 transition-colors" title="진단 기록 보기">
+                ${iconSVG.List}
+            </button>`;
+
+            return `
+                <div class="bg-white border-b border-gray-100 p-4 flex items-center justify-between">
+                    ${backButton}
+                    <h1 class="text-lg font-bold text-gray-700 flex items-center gap-2 text-center break-keep">
+                        ${iconSVG.Activity.replace(/width="20" height="20"/, 'width="20" height="20" class="text-blue-600"')}
+                        한국형 노쇠 지표 자가진단
+                    </h1>
+                    ${historyButton}
+                </div>
+            `;
+        }
+        
+        function renderLanding() {
+            const html = `
+                <div class="p-8 flex flex-col items-center text-center animate-fadeIn">
+                    <div class="mb-8 p-6 bg-blue-100 rounded-full animate-bounce-slow">
+                      <span class="text-6xl">👵👴</span>
+                    </div>
+                    
+                    <h2 class="text-3xl font-extrabold text-gray-900 mb-4 leading-tight">
+                      한국형 노쇠 지표로<br/>
+                      현재 건강 상태 확인
+                    </h2>
+                    <p class="text-gray-600 mb-6 leading-relaxed">
+                      진단 대상자의 정보를 입력하고 <strong>한국형 노쇠 지표(KFI) 8가지 항목</strong>을 확인해보세요.
+                    </p>
+
+                    <input type="text" id="name-input" placeholder="1. 진단 대상자의 이름(예: 홍길동)" value="${state.patientName}" class="w-full p-3 mb-3 border-2 border-gray-200 rounded-xl focus:border-blue-500 transition-colors text-lg" />
+                    <input type="number" id="age-input" placeholder="2. 나이(예: 65)를 숫자로 입력" value="${state.patientAge === null ? '' : state.patientAge}" class="w-full p-3 mb-3 border-2 border-gray-200 rounded-xl focus:border-blue-500 transition-colors text-lg" min="1" />
+                    <input type="tel" id="contact-input" placeholder="3. 연락처(선택 사항, 예: 010-1234-5678)" value="${state.patientContact === '정보 없음' ? '' : state.patientContact}" class="w-full p-3 mb-4 border-2 border-gray-200 rounded-xl focus:border-blue-500 transition-colors text-lg" />
+
+                    <button id="start-test-button" class="w-full py-4 bg-blue-600 hover:bg-blue-700 text-white rounded-2xl text-xl font-bold shadow-lg shadow-blue-200 transition-all transform active:scale-95 flex items-center justify-center gap-2">
+                      자가진단 시작하기 ${iconSVG.Play}
+                    </button>
+                    
+                    <p class="mt-6 text-xs text-gray-400">
+                      * 진단 기록은 공유된 환경에서 모든 사용자와 함께 저장됩니다.
+                    </p>
+                </div>
+            `;
+            return html;
+        }
+
+        function setupLandingEvents() {
+            document.getElementById('start-test-button')?.addEventListener('click', () => {
+                const nameInput = document.getElementById('name-input');
+                const ageInput = document.getElementById('age-input');
+                const contactInput = document.getElementById('contact-input');
+
+                const name = nameInput.value.trim();
+                const age = parseInt(ageInput.value.trim(), 10);
+                const contact = contactInput.value.trim();
 
                 if (!name) {
-                  console.log("이름을 입력해주세요.");
-                  // 사용자에게 시각적 피드백 제공이 필요합니다. (예: 입력창 흔들기)
-                  return;
+                    // Alert replacement
+                    const messageBox = document.createElement('div');
+                    messageBox.className = 'fixed inset-0 bg-gray-900 bg-opacity-70 flex items-center justify-center z-50';
+                    messageBox.innerHTML = `
+                        <div class="bg-white p-6 rounded-xl shadow-xl text-center">
+                            <p class="text-lg font-bold mb-4">이름을 입력해 주세요.</p>
+                            <button class="bg-blue-600 text-white px-4 py-2 rounded-lg" onclick="this.closest('.fixed').remove()">확인</button>
+                        </div>
+                    `;
+                    document.body.appendChild(messageBox);
+                    return;
                 }
                 if (isNaN(age) || age <= 0) {
-                  console.log("유효한 나이(0보다 큰 숫자)를 입력해주세요.");
-                  // 사용자에게 시각적 피드백 제공이 필요합니다.
-                  return;
+                    const messageBox = document.createElement('div');
+                    messageBox.className = 'fixed inset-0 bg-gray-900 bg-opacity-70 flex items-center justify-center z-50';
+                    messageBox.innerHTML = `
+                        <div class="bg-white p-6 rounded-xl shadow-xl text-center">
+                            <p class="text-lg font-bold mb-4">유효한 나이(1 이상의 숫자)를 입력해 주세요.</p>
+                            <button class="bg-blue-600 text-white px-4 py-2 rounded-lg" onclick="this.closest('.fixed').remove()">확인</button>
+                        </div>
+                    `;
+                    document.body.appendChild(messageBox);
+                    return;
                 }
 
-                setPatientName(name);
-                setPatientAge(age);
-                setPatientContact(contact || '정보 없음'); 
-                setStep('question');
-              }}
-              className="w-full py-4 bg-blue-600 hover:bg-blue-700 text-white rounded-2xl text-xl font-bold shadow-lg shadow-blue-200 transition-all transform active:scale-95 flex items-center justify-center gap-2"
-            >
-              자가진단 시작하기 <Play size={20} fill="currentColor" />
-            </button>
-            
-            <p className="mt-6 text-xs text-gray-400">
-              * 진단 기록은 공유된 환경에서 모든 사용자와 함께 저장됩니다.
-            </p>
-          </div>
-        )}
+                state.patientName = name;
+                state.patientAge = age;
+                state.patientContact = contact || '정보 없음'; 
+                state.step = 'question';
+                render();
+            });
 
-        {/* 2. 질문 페이지 */}
-        {step === 'question' && (
-          <div className="flex flex-col h-[600px]">
-            {/* 진행률 바 */}
-            <div className="w-full bg-gray-100 h-2">
-              <div 
-                className="bg-blue-500 h-2 transition-all duration-500 ease-out" 
-                style={{ width: `${((currentQuestionIndex + 1) / questions.length) * 100}%` }}
-              ></div>
-            </div>
+            // Input persistence for navigation
+            document.getElementById('name-input')?.addEventListener('input', (e) => state.patientName = e.target.value.trim());
+            document.getElementById('age-input')?.addEventListener('input', (e) => state.patientAge = parseInt(e.target.value.trim(), 10));
+            document.getElementById('contact-input')?.addEventListener('input', (e) => state.patientContact = e.target.value.trim());
+        }
 
-            <div className="flex-1 p-6 flex flex-col justify-between animate-slideIn">
-              <div>
-                <span className="inline-block px-3 py-1 bg-blue-50 text-blue-600 text-sm font-bold rounded-full mb-4">
-                  {patientName} 님의 Question {currentQuestionIndex + 1} / {questions.length}
-                </span>
-                
-                <div className="text-center mt-4">
-                    <div className="text-6xl mb-6 transform hover:scale-110 transition-transform duration-300">
-                        {questions[currentQuestionIndex].icon}
+        function renderQuestion() {
+            const q = state.questions[state.currentQuestionIndex];
+            const progress = ((state.currentQuestionIndex + 1) / state.questions.length) * 100;
+
+            const html = `
+                <div class="flex flex-col h-[600px] transition-all">
+                    <!-- 진행률 바 -->
+                    <div class="w-full bg-gray-100 h-2">
+                      <div 
+                        class="bg-blue-500 h-2 transition-all duration-500 ease-out" 
+                        style="width: ${progress}%"
+                      ></div>
                     </div>
-                    <h2 className="text-2xl font-bold text-gray-800 leading-snug mb-3 break-keep">
-                    {questions[currentQuestionIndex].text}
-                    </h2>
-                    <p className="text-gray-500 text-sm">
-                        {questions[currentQuestionIndex].subText}
-                    </p>
+
+                    <div class="flex-1 p-6 flex flex-col justify-between animate-slideIn">
+                      <div>
+                        <span class="inline-block px-3 py-1 bg-blue-50 text-blue-600 text-sm font-bold rounded-full mb-4">
+                          ${state.patientName || '익명 사용자'} 님의 Question ${state.currentQuestionIndex + 1} / ${state.questions.length}
+                        </span>
+                        
+                        <div class="text-center mt-4">
+                            <div class="text-6xl mb-6 transform hover:scale-110 transition-transform duration-300">
+                                ${q.icon}
+                            </div>
+                            <h2 class="text-2xl font-bold text-gray-800 leading-snug mb-3 break-keep">
+                            ${q.text}
+                            </h2>
+                            <p class="text-gray-500 text-sm">
+                                ${q.subText}
+                            </p>
+                        </div>
+                      </div>
+
+                      <div class="grid grid-cols-1 gap-3 mt-8">
+                        <!-- '예' 버튼 -->
+                        <button data-score="${q.yesScore}" class="answer-button group relative p-5 rounded-2xl border-2 border-gray-100 hover:border-red-500 hover:bg-red-50 transition-all duration-200 text-left">
+                            <div class="flex items-center justify-between">
+                                <span class="text-xl font-bold text-gray-700 group-hover:text-red-700">예, 그렇습니다 (${q.yesScore}점)</span>
+                                <div class="w-6 h-6 rounded-full border-2 border-gray-300 group-hover:border-red-500 group-hover:bg-red-500 transition-colors"></div>
+                            </div>
+                        </button>
+                        <!-- '아니오' 버튼 -->
+                        <button data-score="${q.noScore}" class="answer-button group relative p-5 rounded-2xl border-2 border-gray-100 hover:border-green-500 hover:bg-green-50 transition-all duration-200 text-left">
+                            <div class="flex items-center justify-between">
+                                <span class="text-xl font-bold text-gray-700 group-hover:text-green-700">아니오 (${q.noScore}점)</span>
+                                <div class="w-6 h-6 rounded-full border-2 border-gray-300 group-hover:border-green-500 group-hover:bg-green-500 transition-colors"></div>
+                            </div>
+                        </button>
+                      </div>
+                    </div>
                 </div>
-              </div>
+            `;
+            return html;
+        }
 
-              <div className="grid grid-cols-1 gap-3 mt-8">
-                {/* '예' 버튼 - 1점 획득 (노쇠 위험 증가) */}
-                <button
-                  onClick={() => handleAnswer(questions[currentQuestionIndex].yesScore)}
-                  className="group relative p-5 rounded-2xl border-2 border-gray-100 hover:border-red-500 hover:bg-red-50 transition-all duration-200 text-left"
-                >
-                    <div className="flex items-center justify-between">
-                        <span className="text-xl font-bold text-gray-700 group-hover:text-red-700">예, 그렇습니다 (1점)</span>
-                        <div className="w-6 h-6 rounded-full border-2 border-gray-300 group-hover:border-red-500 group-hover:bg-red-500 transition-colors"></div>
+        function setupQuestionEvents() {
+            document.querySelectorAll('.answer-button').forEach(button => {
+                button.addEventListener('click', (e) => {
+                    const score = parseInt(e.currentTarget.dataset.score, 10);
+                    handleAnswer(score);
+                });
+            });
+        }
+
+        function renderResult() {
+            const result = getResultAnalysis(state.totalScore);
+            const name = state.patientName || '익명 사용자';
+            const age = state.patientAge ? `(${state.patientAge}세)` : '';
+
+            const html = `
+                <div class="p-8 animate-fadeIn text-center">
+                    <div class="mb-6">
+                        ${result.icon}
+                        <h2 class="text-3xl font-bold text-gray-900 mb-1">${name} ${age}</h2>
+                        <p class="text-3xl font-extrabold text-blue-600 mb-2">${result.level}</p>
+                        <p class="text-gray-500">총점 <span class="font-bold text-gray-900 text-xl">${state.totalScore}</span> / ${state.MAX_SCORE}점</p>
                     </div>
-                </button>
-                {/* '아니오' 버튼 - 0점 획득 (노쇠 위험 없음) */}
-                <button
-                  onClick={() => handleAnswer(questions[currentQuestionIndex].noScore)}
-                  className="group relative p-5 rounded-2xl border-2 border-gray-100 hover:border-green-500 hover:bg-green-50 transition-all duration-200 text-left"
-                >
-                    <div className="flex items-center justify-between">
-                        <span className="text-xl font-bold text-gray-700 group-hover:text-green-700">아니오 (0점)</span>
-                        <div className="w-6 h-6 rounded-full border-2 border-gray-300 group-hover:border-green-500 group-hover:bg-green-500 transition-colors"></div>
-                    </div>
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
 
-        {/* 3. 결과 페이지 */}
-        {step === 'result' && (
-          <div className="p-8 animate-fadeIn text-center">
-            {(() => {
-              const result = getResultAnalysis(totalScore);
-              const name = patientName || '익명 사용자';
-              const age = patientAge ? `(${patientAge}세)` : '';
-              return (
-                <>
-                  <div className="mb-6">
-                    {result.icon}
-                    <h2 className="text-3xl font-bold text-gray-900 mb-1">{name} {age}</h2>
-                    <p className="text-3xl font-extrabold text-blue-600 mb-2">{result.level}</p>
-                    <p className="text-gray-500">총점 <span className="font-bold text-gray-900 text-xl">{totalScore}</span> / {MAX_SCORE}점</p>
-                  </div>
-
-                  <div className={`p-6 rounded-2xl text-left mb-6 ${result.colorClass} border`}>
-                    <p className="font-bold text-lg mb-2 flex items-center gap-2">
-                        <Activity className={result.iconColor} size={20}/> 노쇠 진단 결과
-                    </p>
-                    <p className="leading-relaxed mb-4">{result.desc}</p>
-                    
-                    <div className="bg-white/50 p-4 rounded-xl">
-                        <p className="font-bold text-sm mb-1 flex items-center gap-1">
-                            <HeartPulse size={16} className="text-red-500"/>
-                            권장 행동
+                    <div class="p-6 rounded-2xl text-left mb-6 ${result.colorClass} border">
+                        <p class="font-bold text-lg mb-2 flex items-center gap-2">
+                            ${iconSVG.Activity.replace(/width="20" height="20"/, `width="20" height="20" class="${result.iconColor}"`)} 노쇠 진단 결과
                         </p>
-                        <p className="text-sm font-medium">{result.action}</p>
+                        <p class="leading-relaxed mb-4">${result.desc}</p>
+                        
+                        <div class="bg-white/50 p-4 rounded-xl">
+                            <p class="font-bold text-sm mb-1 flex items-center gap-1">
+                                ${iconSVG.HeartPulse.replace(/width="16" height="16"/, 'width="16" height="16" class="text-red-500"')}
+                                권장 행동
+                            </p>
+                            <p class="text-sm font-medium">${result.action}</p>
+                        </div>
                     </div>
+
+                    <div class="grid grid-cols-2 gap-3">
+                        <button id="copy-result-button" class="flex items-center justify-center gap-2 p-4 rounded-xl border-2 border-gray-200 text-gray-700 font-bold hover:bg-gray-50 transition-colors">
+                            ${iconSVG.Copy} 결과 복사
+                        </button>
+                        <button id="show-history-button-2" class="flex items-center justify-center gap-2 p-4 rounded-xl bg-gray-900 text-white font-bold hover:bg-black transition-colors" title="진단 기록 보기">
+                            ${iconSVG.List.replace(/width="20" height="20"/, 'width="18" height="18"')} 기록 보기
+                        </button>
+                    </div>
+                    
+                    <button id="reset-test-button" class="w-full flex items-center justify-center gap-2 p-4 rounded-xl bg-blue-100 text-blue-700 font-bold hover:bg-blue-200 transition-colors mt-3">
+                        ${iconSVG.RotateCcw.replace(/width="20" height="20"/, 'width="18" height="18"')} 다른 사람 테스트 시작
+                    </button>
+                </div>
+            `;
+            return html;
+        }
+
+        function setupResultEvents() {
+            document.getElementById('copy-result-button')?.addEventListener('click', copyResult);
+            document.getElementById('reset-test-button')?.addEventListener('click', resetTest);
+            document.getElementById('show-history-button-2')?.addEventListener('click', () => {
+                showHistoryModal(true);
+            });
+        }
+        
+        // --- Modal Functions ---
+        function showHistoryModal(show) {
+            const container = document.getElementById('history-modal-container');
+            if (show) {
+                renderHistoryModal();
+                container.classList.remove('hidden');
+                container.classList.add('flex');
+            } else {
+                container.classList.add('hidden');
+                container.classList.remove('flex');
+                container.innerHTML = '';
+            }
+        }
+        
+        function renderHistoryModal() {
+            const container = document.getElementById('history-modal-container');
+            const dataHtml = state.historyData.length === 0 ? `
+                <div class="text-center p-8 text-gray-500">
+                    <p class="text-lg">저장된 진단 기록이 없습니다.</p>
+                    <p class="text-sm">테스트를 완료하시면 여기에 기록이 나타납니다.</p>
+                </div>
+            ` : state.historyData.map((record, index) => {
+                const result = getResultAnalysis(record.score);
+                const dateString = record.timestamp && record.timestamp.toDate ? record.timestamp.toDate().toLocaleString('ko-KR', {year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'}) : '날짜 알 수 없음';
+                
+                return `
+                    <div class="p-4 rounded-xl border-l-4 shadow-sm ${result.colorClass.replace(/bg-red-50 text-red-900 border-red-200/g, 'border-red-500 bg-red-50').replace(/bg-yellow-50 text-yellow-900 border-yellow-200/g, 'border-yellow-500 bg-yellow-50').replace(/bg-green-50 text-green-900 border-green-200/g, 'border-green-500 bg-green-50')}">
+                        <div class="flex justify-between items-start">
+                            <div>
+                                <p class="font-bold text-gray-900 text-xl mb-1 flex items-center gap-2">
+                                    ${record.patientName || '익명 사용자'} 
+                                    ${record.patientAge && record.patientAge !== '정보 없음' ? `<span class="text-sm font-normal text-gray-500">(${record.patientAge}세)</span>` : ''}
+                                </p>
+                                ${record.patientContact && record.patientContact !== '정보 없음' ? 
+                                    `<p class="text-xs text-gray-500 mb-2 flex items-center gap-1">
+                                        <span class="font-medium">연락처:</span> ${record.patientContact}
+                                    </p>` : ''}
+                                <p class="font-bold text-lg">${record.level}</p>
+                                <p class="text-2xl font-extrabold">${record.score}점</p>
+                            </div>
+                            <div class="text-right text-sm text-gray-600">
+                                ${dateString}
+                            </div>
+                        </div>
+                        <p class="text-sm mt-2 text-gray-700">권장: ${record.action}</p>
+                    </div>
+                `;
+            }).join('');
+            
+            container.innerHTML = `
+                <div class="w-full max-w-xl bg-white rounded-3xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
+                  <!-- 모달 헤더 -->
+                  <div class="p-5 border-b flex justify-between items-center">
+                    <h3 class="text-xl font-bold text-gray-800 flex items-center gap-2">
+                      ${iconSVG.List.replace(/width="20" height="20"/, 'width="20" height="20" class="text-blue-600"')} 진단 기록 히스토리
+                    </h3>
+                    <button id="modal-close-button" class="p-2 rounded-full hover:bg-gray-100 text-gray-500">
+                      ${iconSVG.X}
+                    </button>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-3">
+                  <!-- 모달 내용 -->
+                  <div class="flex-1 overflow-y-auto p-5 space-y-4">
+                    ${dataHtml}
+                  </div>
+
+                  <!-- 모달 푸터 -->
+                  <div class="p-5 border-t">
                     <button 
-                        onClick={copyResult}
-                        className="flex items-center justify-center gap-2 p-4 rounded-xl border-2 border-gray-200 text-gray-700 font-bold hover:bg-gray-50 transition-colors"
+                      id="export-csv-button"
+                      ${state.historyData.length === 0 ? 'disabled' : ''}
+                      class="w-full py-3 bg-green-600 hover:bg-green-700 text-white rounded-xl text-lg font-bold flex items-center justify-center gap-2 disabled:opacity-50 transition-all"
                     >
-                        <Copy size={18} /> 결과 복사
-                    </button>
-                    <button 
-                        onClick={() => setIsHistoryModalOpen(true)}
-                        className="flex items-center justify-center gap-2 p-4 rounded-xl bg-gray-900 text-white font-bold hover:bg-black transition-colors"
-                        title="진단 기록 보기"
-                    >
-                        <List size={18} /> 기록 보기
+                      ${iconSVG.Download} Excel 파일로 다운로드 (CSV)
                     </button>
                   </div>
-                  
-                  <button 
-                      onClick={resetTest}
-                      className="w-full flex items-center justify-center gap-2 p-4 rounded-xl bg-blue-100 text-blue-700 font-bold hover:bg-blue-200 transition-colors mt-3"
-                  >
-                      <RotateCcw size={18} /> 다른 사람 테스트 시작
-                  </button>
-                </>
-              );
-            })()}
-          </div>
-        )}
-      </div>
+                </div>
+            `;
+            
+            document.getElementById('modal-close-button').addEventListener('click', () => showHistoryModal(false));
+            document.getElementById('export-csv-button').addEventListener('click', exportToCSV);
+        }
 
-      {/* 토스트 메시지 */}
-      {showToast && (
-        <div className="fixed bottom-10 left-1/2 transform -translate-x-1/2 bg-gray-800 text-white px-6 py-3 rounded-full shadow-lg text-sm font-bold flex items-center gap-2 animate-bounce">
-            <CheckCircle size={16} className="text-green-400"/>
-            결과가 복사되었습니다!
-        </div>
-      )}
-    </div>
-  );
-};
+        // --- Main Render Loop ---
+        function render() {
+            const appContainer = document.getElementById('app');
+            const mainCard = document.querySelector('.main-card');
 
-export default OralFrailtyTest;
+            // Remove loading spinner
+            document.getElementById('loading-spinner')?.remove();
+
+            // Create main card if it doesn't exist
+            if (!mainCard) {
+                appContainer.innerHTML = `
+                    <div class="main-card w-full max-w-lg bg-white/90 backdrop-blur-sm rounded-3xl shadow-2xl overflow-hidden border border-white/50 transition-all duration-300">
+                        <!-- Header -->
+                        <div id="card-header"></div>
+                        <!-- Content -->
+                        <div id="card-content"></div>
+                    </div>
+                `;
+            }
+
+            // Update Header (always render to update button visibility)
+            document.getElementById('card-header').innerHTML = renderHeader();
+            document.getElementById('back-button')?.addEventListener('click', handleBack);
+            document.getElementById('history-button')?.addEventListener('click', () => showHistoryModal(true));
+
+            // Update Content based on state.step
+            const contentContainer = document.getElementById('card-content');
+            let contentHtml = '';
+
+            // Clean up previous event listeners (important for vanilla JS)
+            contentContainer.replaceWith(contentContainer.cloneNode(true));
+            const newContentContainer = document.getElementById('card-content');
+            
+            switch (state.step) {
+                case 'landing':
+                    contentHtml = renderLanding();
+                    newContentContainer.innerHTML = contentHtml;
+                    setupLandingEvents();
+                    break;
+                case 'question':
+                    contentHtml = renderQuestion();
+                    newContentContainer.innerHTML = contentHtml;
+                    setupQuestionEvents();
+                    break;
+                case 'result':
+                    contentHtml = renderResult();
+                    newContentContainer.innerHTML = contentHtml;
+                    setupResultEvents();
+                    break;
+                case 'loading':
+                default:
+                    // Should be handled before render() is called, but fallback just in case
+                    newContentContainer.innerHTML = `<div class="p-8 text-center text-gray-500">로딩 중...</div>`;
+                    break;
+            }
+        }
+
+        // --- Initialization ---
+        window.onload = setupFirebase;
+    </script>
+</body>
+</html>
